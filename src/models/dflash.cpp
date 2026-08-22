@@ -4,6 +4,33 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
+// DFlash/DSpark graphs borrow tensors (token_embd, output) from the target model's
+// buffers via ctx_other. Those tensors are pre-allocated on whatever device the
+// *target* model was placed on; if that device is not among the draft model's
+// devices, the scheduler cannot route ops referencing them and aborts with
+// "pre-allocated tensor (...) in a buffer (...) that cannot run the operation".
+// Detect the mismatch early and raise an actionable error instead.
+static void check_borrowed_tensor_placement(const llama_model & draft, const ggml_tensor * t, const char * name) {
+    if (!t || !t->buffer) {
+        return; // not pre-allocated; the scheduler is free to place it
+    }
+    auto * buf_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    if (!buf_dev || ggml_backend_dev_type(buf_dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return; // host buffer, always visible to the scheduler
+    }
+    for (const auto & dev : draft.devices) {
+        if (dev.dev == buf_dev) {
+            return;
+        }
+    }
+    throw std::runtime_error(format(
+        "%s: tensor '%s' borrowed from the target context resides on device '%s', which is not "
+        "enabled for the draft model (%d device%s). Target and draft must share a common device set "
+        "for dflash/dspark speculative decoding; align --device/--spec-draft-device accordingly.",
+        __func__, name, ggml_backend_dev_name(buf_dev), (int) draft.devices.size(),
+        draft.devices.size() == 1 ? "" : "s"));
+}
+
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -443,6 +470,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
         GGML_ASSERT(model_other->tok_embd != nullptr && "DFlash decoder requires the target model's token embeddings");
         tok_embd = model_other->tok_embd;
+        check_borrowed_tensor_placement(model, tok_embd, "token_embd");
     }
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
@@ -527,6 +555,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         GGML_ASSERT(model_other->output != nullptr && "DFlash decoder requires the target model's output projection");
         output   = model_other->output;
         output_s = model_other->output_s;
+        check_borrowed_tensor_placement(model, output, "output");
     }
 
     cur = build_lora_mm(output, cur, output_s);
@@ -713,6 +742,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
         GGML_ASSERT(model_other->output != nullptr && "DSpark decoder requires the target model's output projection");
         output   = model_other->output;
         output_s = model_other->output_s;
+        check_borrowed_tensor_placement(model, output, "output");
     }
 
     cur = build_lora_mm(output, cur, output_s);
